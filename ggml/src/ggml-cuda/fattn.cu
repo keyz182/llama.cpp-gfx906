@@ -320,6 +320,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     const int cc = ggml_cuda_info().devices[device].cc;
 
+    if (getenv("GGML_FATTN_DEBUG")) {
+        fprintf(stderr, "[fattn-entry] Kne0=%lld Vne0=%lld Ktype=%d Vtype=%d gqa=%d\n",
+                (long long)K->ne[0], (long long)V->ne[0], (int)K->type, (int)V->type, gqa_ratio);
+    }
+
     switch (K->ne[0]) {
         case  40:
         case  64:
@@ -469,20 +474,34 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 #ifdef GGML_USE_HIP
     if (K->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_Q8_0) {
         // Absorbed-MLA (DeepSeek-V2/V3) presents K head dim 576 / V head dim 512 as MQA.
-        // The gfx906 Q8 tile kernel has a dedicated 576/512 instance (ncols {16,32}); route the
-        // compressed-KV shape there instead of falling back to the wider F16 tile (which keeps a
-        // dense ~270 KB/token KV). The case-576 switch above already guarantees V->ne[0]==512 &&
-        // gqa_opt_applies; the gqa_ratio>8 gate matches the kernel's only available 576/512 launch
-        // (launch_fattn_tile_q8_switch_ncols2 DV==512 -> ncols2=16), so the GGML_ABORT fall-through
-        // in fattn-q8.cuh stays unreachable. A gqa_ratio<=8 MLA shape (none in current models)
-        // correctly falls back to BEST_FATTN_KERNEL_TILE rather than aborting.
-        const bool mla_576_q8 = (K->ne[0] == 576) && (V->ne[0] == 512) &&
+        // The gfx906 Q8 tile kernel has a dedicated 576/512 instance (ncols {16,32}) that is much
+        // faster than the F16 tile fallback (bench: pp +107%, tg +6.8% on DeepSeek-V2-Lite MLA GGUF).
+        //
+        // *** OPT-IN, OFF BY DEFAULT *** — set GGML_FATTN_MLA_Q8=1 to enable. The 576/512 tile-q8
+        // kernel currently has a latent out-of-bounds WRITE that corrupts a neighbouring allocation
+        // during real generation (small/odd batch shapes); the corruption surfaces as an illegal
+        // memory access in the *next* MMQ kernel (quantize_mmq_q8_1, mmq.cu:322), confirmed under
+        // AMD_SERIALIZE_KERNEL=3. llama-bench's fixed shapes do not trigger it; llama-cli generation
+        // does. Default routing therefore keeps the stable F16 tile (BEST_FATTN_KERNEL_TILE). Re-enable
+        // once the gfx906 fattn-tile-q8 dkq576/dv512 instance's bounds are fixed (see PORT_BLOCKED.md).
+        //
+        // The case-576 switch above already guarantees V->ne[0]==512 && gqa_opt_applies; the
+        // gqa_ratio>8 gate matches the kernel's only available 576/512 launch (ncols2=16), keeping the
+        // fattn-q8.cuh DV==512 GGML_ABORT unreachable.
+        static const bool mla_q8_optin = getenv("GGML_FATTN_MLA_Q8") != nullptr;
+        const bool mla_576_q8 = mla_q8_optin && (K->ne[0] == 576) && (V->ne[0] == 512) &&
                                 gqa_opt_applies && (gqa_ratio > 8);
         const bool q8_head_size_supported = (K->ne[0] % 32 == 0) &&
                                             (K->ne[0] != 40) &&
                                             (K->ne[0] != 80) &&
                                             (K->ne[0] != 112) &&
                                             (K->ne[0] != 576 || mla_576_q8);
+
+        if (getenv("GGML_FATTN_DEBUG")) {
+            fprintf(stderr, "[fattn-q8] Kne0=%lld Vne0=%lld gqa=%d gqa_opt=%d -> %s\n",
+                    (long long)K->ne[0], (long long)V->ne[0], gqa_ratio, (int)gqa_opt_applies,
+                    q8_head_size_supported ? "TILE_Q8" : "TILE(fallback)");
+        }
 
         if (q8_head_size_supported) {
             return BEST_FATTN_KERNEL_TILE_Q8;
