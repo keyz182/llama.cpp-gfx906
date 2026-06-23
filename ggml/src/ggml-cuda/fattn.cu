@@ -321,8 +321,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     const int cc = ggml_cuda_info().devices[device].cc;
 
     if (getenv("GGML_FATTN_DEBUG")) {
-        fprintf(stderr, "[fattn-entry] Kne0=%lld Vne0=%lld Ktype=%d Vtype=%d gqa=%d\n",
-                (long long)K->ne[0], (long long)V->ne[0], (int)K->type, (int)V->type, gqa_ratio);
+        fprintf(stderr, "[fattn-entry] Kne0=%lld Vne0=%lld Qne1=%lld Kne1=%lld Ktype=%d gqa=%d\n",
+                (long long)K->ne[0], (long long)V->ne[0], (long long)Q->ne[1], (long long)K->ne[1],
+                (int)K->type, gqa_ratio);
     }
 
     switch (K->ne[0]) {
