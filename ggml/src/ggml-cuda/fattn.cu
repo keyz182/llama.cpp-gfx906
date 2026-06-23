@@ -468,11 +468,21 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
 #ifdef GGML_USE_HIP
     if (K->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_Q8_0) {
+        // Absorbed-MLA (DeepSeek-V2/V3) presents K head dim 576 / V head dim 512 as MQA.
+        // The gfx906 Q8 tile kernel has a dedicated 576/512 instance (ncols {16,32}); route the
+        // compressed-KV shape there instead of falling back to the wider F16 tile (which keeps a
+        // dense ~270 KB/token KV). The case-576 switch above already guarantees V->ne[0]==512 &&
+        // gqa_opt_applies; the gqa_ratio>8 gate matches the kernel's only available 576/512 launch
+        // (launch_fattn_tile_q8_switch_ncols2 DV==512 -> ncols2=16), so the GGML_ABORT fall-through
+        // in fattn-q8.cuh stays unreachable. A gqa_ratio<=8 MLA shape (none in current models)
+        // correctly falls back to BEST_FATTN_KERNEL_TILE rather than aborting.
+        const bool mla_576_q8 = (K->ne[0] == 576) && (V->ne[0] == 512) &&
+                                gqa_opt_applies && (gqa_ratio > 8);
         const bool q8_head_size_supported = (K->ne[0] % 32 == 0) &&
                                             (K->ne[0] != 40) &&
                                             (K->ne[0] != 80) &&
                                             (K->ne[0] != 112) &&
-                                            (K->ne[0] != 576);
+                                            (K->ne[0] != 576 || mla_576_q8);
 
         if (q8_head_size_supported) {
             return BEST_FATTN_KERNEL_TILE_Q8;
