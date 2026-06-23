@@ -21,6 +21,6 @@
 // ============================================
 // ROPE Optimization
 // ============================================
-#define GFX906_ROPE_ENABLED 1
+#define GFX906_ROPE_ENABLED 0
 
 #endif // GGML_HIP_GFX906

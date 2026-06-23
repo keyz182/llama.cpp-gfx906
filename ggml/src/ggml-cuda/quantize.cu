@@ -240,70 +240,19 @@ static __global__ void quantize_mmq_q8_1(
     // New approach: fused asm block = 3 NOPs total (75% reduction!)
     // =========================================================================
     if constexpr (vals_per_scale == 32 && vals_per_sum == 32) {
-        // DS4 layout: Fully fused reduction for both max and sum
-        int amax_i = __float_as_int(amax);
-        int sum_i  = __float_as_int(sum);
-        int amax_tmp, sum_tmp;
-
-        asm volatile(
-            // === XOR4: row_shl:4 + row_shr:4 with bank masks ===
-            "v_mov_b32 %0, %4\n"                                              // amax_tmp = amax
-            "v_mov_b32 %1, %5\n"                                              // sum_tmp = sum
-            "s_nop 1\n"
-            "v_mov_b32_dpp %0, %4 row_shl:4 row_mask:0xf bank_mask:0x5\n"     // amax_tmp for banks 0,2
-            "v_mov_b32_dpp %1, %5 row_shl:4 row_mask:0xf bank_mask:0x5\n"     // sum_tmp for banks 0,2
-            "v_mov_b32_dpp %0, %4 row_shr:4 row_mask:0xf bank_mask:0xa\n"     // amax_tmp for banks 1,3
-            "v_mov_b32_dpp %1, %5 row_shr:4 row_mask:0xf bank_mask:0xa\n"     // sum_tmp for banks 1,3
-            // Combine xor4 results
-            "v_max_f32 %2, %4, %0\n"                                          // amax = max(amax, amax_tmp)
-            "v_add_f32 %3, %5, %1\n"                                          // sum = sum + sum_tmp
-
-            // === XOR2: quad_perm:[2,3,0,1] - fused max/add ===
-            "s_nop 1\n"
-            "v_max_f32_dpp %2, %2, %2 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf\n"
-            "v_add_f32_dpp %3, %3, %3 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf\n"
-
-            // === XOR1: quad_perm:[1,0,3,2] - fused max/add ===
-            // Using s_nop 1 instead of 4 - the operations above provide enough distance
-            "s_nop 1\n"
-            "v_max_f32_dpp %2, %2, %2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n"
-            "v_add_f32_dpp %3, %3, %3 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n"
-
-            : "=&v"(amax_tmp), "=&v"(sum_tmp), "=v"(amax_i), "=v"(sum_i)
-            : "v"(amax_i), "v"(sum_i)
-            : "memory"
-        );
-
-        amax = __int_as_float(amax_i);
-        sum  = __int_as_float(sum_i);
+        // DS4 layout: 8-thread reduction (XOR4 → XOR2 → XOR1)
+        amax = fmaxf(amax, __shfl_xor(amax, 4, WARP_SIZE));
+        sum  += __shfl_xor(sum,  4, WARP_SIZE);
+        amax = fmaxf(amax, __shfl_xor(amax, 2, WARP_SIZE));
+        sum  += __shfl_xor(sum,  2, WARP_SIZE);
+        amax = fmaxf(amax, __shfl_xor(amax, 1, WARP_SIZE));
+        sum  += __shfl_xor(sum,  1, WARP_SIZE);
 
     } else if constexpr (vals_per_scale == 32) {
-        // D4 layout: Only max reduction needed (no sum)
-        int amax_i = __float_as_int(amax);
-        int amax_tmp;
-
-        asm volatile(
-            // === XOR4 ===
-            "v_mov_b32 %0, %2\n"
-            "s_nop 1\n"
-            "v_mov_b32_dpp %0, %2 row_shl:4 row_mask:0xf bank_mask:0x5\n"
-            "v_mov_b32_dpp %0, %2 row_shr:4 row_mask:0xf bank_mask:0xa\n"
-            "v_max_f32 %1, %2, %0\n"
-
-            // === XOR2 ===
-            "s_nop 1\n"
-            "v_max_f32_dpp %1, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf\n"
-
-            // === XOR1 ===
-            "s_nop 1\n"
-            "v_max_f32_dpp %1, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n"
-
-            : "=&v"(amax_tmp), "=v"(amax_i)
-            : "v"(amax_i)
-            : "memory"
-        );
-
-        amax = __int_as_float(amax_i);
+        // D4 layout: 8-thread max reduction (XOR4 → XOR2 → XOR1)
+        amax = fmaxf(amax, __shfl_xor(amax, 4, WARP_SIZE));
+        amax = fmaxf(amax, __shfl_xor(amax, 2, WARP_SIZE));
+        amax = fmaxf(amax, __shfl_xor(amax, 1, WARP_SIZE));
 
     } else {
         // D2S6 layout: Different reduction widths, use generic path

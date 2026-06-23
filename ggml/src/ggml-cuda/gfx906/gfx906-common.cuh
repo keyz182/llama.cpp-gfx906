@@ -93,16 +93,7 @@ DEFINE_FUSED_DPP_F32(hip_max_xor8_f32, "s_nop 1\n", "row_ror:8", "v_max_f32_dpp"
 #undef DEFINE_FUSED_DPP_F32
 
 static __device__ __forceinline__ float hip_shuffle_xor4_f32(float x) {
-    int v_src = __float_as_int(x);
-    int v_dst;
-    asm volatile(
-        "v_mov_b32 %0, %1\n"
-        "s_nop 1\n"
-        "v_mov_b32_dpp %0, %1 row_shl:4 row_mask:0xf bank_mask:0x5\n"
-        "v_mov_b32_dpp %0, %1 row_shr:4 row_mask:0xf bank_mask:0xa\n"
-        : "=v"(v_dst) : "v"(v_src) : "memory"
-    );
-    return __int_as_float(v_dst);
+    return __int_as_float(__shfl_xor(__float_as_int(x), 4));
 }
 
 static __device__ __forceinline__ float hip_shuffle_xor16_f32(float x) {
@@ -132,12 +123,10 @@ struct MaxOp {
 
 template<int width = WARP_SIZE, typename Op>
 static __device__ __forceinline__ float warp_reduce_amd_f32(float x) {
-    if (width >= 2)  x = Op::xor1(x);
-    if (width >= 4)  x = Op::xor2(x);
-    if (width >= 8)  x = Op::apply(x, hip_shuffle_xor4_f32(x));
-    if (width >= 16) x = Op::xor8(x);
-    if (width >= 32) x = Op::apply(x, hip_shuffle_xor16_f32(x));
-    if (width == 64) x = Op::apply(x, __shfl_xor(x, 32, 64));
+#pragma unroll
+    for (int offset = width / 2; offset > 0; offset >>= 1) {
+        x = Op::apply(x, __shfl_xor(x, offset, 64));
+    }
     return x;
 }
 
@@ -170,15 +159,8 @@ static __device__ __forceinline__ T hip_dpp_xor2(T value) {
 template<typename T>
 static __device__ __forceinline__ T hip_dpp_xor4(T value) {
     static_assert(sizeof(T) == 4, "DPP operations require 32-bit types");
-    int v_src = *reinterpret_cast<int*>(&value);
-    int v_dst;
-    asm volatile(
-        "v_mov_b32 %0, %1\n"
-        "s_nop 1\n"
-        "v_mov_b32_dpp %0, %1 row_shl:4 row_mask:0xf bank_mask:0x5\n"
-        "v_mov_b32_dpp %0, %1 row_shr:4 row_mask:0xf bank_mask:0xa\n"
-        : "=v"(v_dst) : "v"(v_src) : "memory"
-    );
+    int v_src = *reinterpret_cast<int const*>(&value);
+    int v_dst = __shfl_xor(v_src, 4);
     return *reinterpret_cast<T*>(&v_dst);
 }
 

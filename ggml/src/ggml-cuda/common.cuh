@@ -426,14 +426,7 @@ struct ggml_cuda_unroll<1> {
 template<int width = WARP_SIZE, typename T>
 static __device__ __forceinline__ T ggml_cuda_shfl_xor_sync(T x, int offset) {
 #if defined(GGML_USE_HIP)
-    switch (~offset) {
-        case ~1:  return hip_dpp_xor1(x);
-        case ~2:  return hip_dpp_xor2(x);
-        case ~4:  return hip_dpp_xor4(x);
-        case ~8:  return hip_dpp_xor8(x);
-        case ~16: return hip_dpp_xor16(x);
-        default:  return __shfl_xor(x, offset, width);
-    }
+    return __shfl_xor(x, offset, width);
 #else
     return __shfl_xor_sync(0xffffffff, x, offset, width);
 #endif
