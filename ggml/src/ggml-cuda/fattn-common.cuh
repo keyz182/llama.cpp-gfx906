@@ -852,8 +852,13 @@ void launch_fattn(
         K_data = (char *) K_f16.ptr;
     }
 
+    // The V_is_K_view shortcut aliases V's data to K's converted buffer. This is only valid when
+    // K_data is itself in f16 (K was native f16, or was converted because need_f16_K). Kernels that
+    // consume K in its native quantized type (need_f16_K == false, e.g. the gfx906 tile-q8 kernel)
+    // leave K_data in q8_0; aliasing V to it would make the kernel read q8_0 bytes as f16 (garbage/NaN).
+    const bool k_data_is_f16 = (K->type == GGML_TYPE_F16) || need_f16_K;
     if (need_f16_V && V->type != GGML_TYPE_F16) {
-        if (V_is_K_view) {
+        if (V_is_K_view && k_data_is_f16) {
             V_data = K_data;
             nb21   = nb11;
             nb22   = nb12;

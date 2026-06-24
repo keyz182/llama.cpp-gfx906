@@ -475,16 +475,22 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 #ifdef GGML_USE_HIP
     if (K->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_Q8_0) {
         // Absorbed-MLA (DeepSeek-V2/V3) presents K head dim 576 / V head dim 512 as MQA.
-        // The gfx906 Q8 tile kernel has a dedicated 576/512 instance (ncols {16,32}) that is much
-        // faster than the F16 tile fallback (bench: pp +107%, tg +6.8% on DeepSeek-V2-Lite MLA GGUF).
+        // The gfx906 Q8 tile kernel has a dedicated 576/512 instance (ncols {16,32}).
         //
-        // *** OPT-IN, OFF BY DEFAULT *** — set GGML_FATTN_MLA_Q8=1 to enable. The 576/512 tile-q8
-        // kernel currently has a latent out-of-bounds WRITE that corrupts a neighbouring allocation
-        // during real generation (small/odd batch shapes); the corruption surfaces as an illegal
-        // memory access in the *next* MMQ kernel (quantize_mmq_q8_1, mmq.cu:322), confirmed under
-        // AMD_SERIALIZE_KERNEL=3. llama-bench's fixed shapes do not trigger it; llama-cli generation
-        // does. Default routing therefore keeps the stable F16 tile (BEST_FATTN_KERNEL_TILE). Re-enable
-        // once the gfx906 fattn-tile-q8 dkq576/dv512 instance's bounds are fixed (see PORT_BLOCKED.md).
+        // *** OPT-IN, OFF BY DEFAULT *** — set GGML_FATTN_MLA_Q8=1 to enable. This path is now
+        // CORRECT (the crash below is fixed) but is NOT faster than the F16 tile and is therefore
+        // left off by default. History:
+        //   - The earlier crash (HSA aperture violation attributed to the next MMQ kernel
+        //     quantize_mmq_q8_1) was NOT an OOB write in this kernel. Root cause was in launch_fattn:
+        //     the V_is_K_view shortcut aliased V's data to K's buffer, but this kernel keeps K as
+        //     q8_0 (need_f16_K=false), so V was read as f16 over q8_0 bytes -> NaN attention output
+        //     -> NaN router logits -> out-of-range MoE expert ids -> OOB x[] read in quantize_mmq_q8_1.
+        //     Fixed by guarding that alias on k_data_is_f16 (fattn-common.cuh).
+        //   - The previously reported "+107% pp" was an artifact of that same bug: the NaN output
+        //     collapsed MoE routing so mul_mat_q ran ~2.6x less work (481ms vs 1256ms). With correct
+        //     V, prompt throughput is ~parity with F16 (pp ~984 vs ~1000); profiling shows MoE
+        //     matmul dominates (~80%) and the Q8 attention kernel is itself slower than the F16 tile
+        //     (190ms vs 127ms; 145ms even with a free V load). See PORT_BLOCKED.md.
         //
         // The case-576 switch above already guarantees V->ne[0]==512 && gqa_opt_applies; the
         // gqa_ratio>8 gate matches the kernel's only available 576/512 launch (ncols2=16), keeping the
