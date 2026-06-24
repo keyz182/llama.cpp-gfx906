@@ -320,12 +320,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     const int cc = ggml_cuda_info().devices[device].cc;
 
-    if (getenv("GGML_FATTN_DEBUG")) {
-        fprintf(stderr, "[fattn-entry] Kne0=%lld Vne0=%lld Qne1=%lld Kne1=%lld Ktype=%d gqa=%d\n",
-                (long long)K->ne[0], (long long)V->ne[0], (long long)Q->ne[1], (long long)K->ne[1],
-                (int)K->type, gqa_ratio);
-    }
-
     switch (K->ne[0]) {
         case  40:
         case  64:
@@ -474,41 +468,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
 #ifdef GGML_USE_HIP
     if (K->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_Q8_0) {
-        // Absorbed-MLA (DeepSeek-V2/V3) presents K head dim 576 / V head dim 512 as MQA.
-        // The gfx906 Q8 tile kernel has a dedicated 576/512 instance (ncols {16,32}).
-        //
-        // *** OPT-IN, OFF BY DEFAULT *** — set GGML_FATTN_MLA_Q8=1 to enable. This path is now
-        // CORRECT (the crash below is fixed) but is NOT faster than the F16 tile and is therefore
-        // left off by default. History:
-        //   - The earlier crash (HSA aperture violation attributed to the next MMQ kernel
-        //     quantize_mmq_q8_1) was NOT an OOB write in this kernel. Root cause was in launch_fattn:
-        //     the V_is_K_view shortcut aliased V's data to K's buffer, but this kernel keeps K as
-        //     q8_0 (need_f16_K=false), so V was read as f16 over q8_0 bytes -> NaN attention output
-        //     -> NaN router logits -> out-of-range MoE expert ids -> OOB x[] read in quantize_mmq_q8_1.
-        //     Fixed by guarding that alias on k_data_is_f16 (fattn-common.cuh).
-        //   - The previously reported "+107% pp" was an artifact of that same bug: the NaN output
-        //     collapsed MoE routing so mul_mat_q ran ~2.6x less work (481ms vs 1256ms). With correct
-        //     V, prompt throughput is ~parity with F16 (pp ~984 vs ~1000); profiling shows MoE
-        //     matmul dominates (~80%) and the Q8 attention kernel is itself slower than the F16 tile
-        //     (190ms vs 127ms; 145ms even with a free V load). See PORT_BLOCKED.md.
-        //
-        // The case-576 switch above already guarantees V->ne[0]==512 && gqa_opt_applies; the
-        // gqa_ratio>8 gate matches the kernel's only available 576/512 launch (ncols2=16), keeping the
-        // fattn-q8.cuh DV==512 GGML_ABORT unreachable.
-        static const bool mla_q8_optin = getenv("GGML_FATTN_MLA_Q8") != nullptr;
-        const bool mla_576_q8 = mla_q8_optin && (K->ne[0] == 576) && (V->ne[0] == 512) &&
-                                gqa_opt_applies && (gqa_ratio > 8);
         const bool q8_head_size_supported = (K->ne[0] % 32 == 0) &&
                                             (K->ne[0] != 40) &&
                                             (K->ne[0] != 80) &&
                                             (K->ne[0] != 112) &&
-                                            (K->ne[0] != 576 || mla_576_q8);
-
-        if (getenv("GGML_FATTN_DEBUG")) {
-            fprintf(stderr, "[fattn-q8] Kne0=%lld Vne0=%lld gqa=%d gqa_opt=%d -> %s\n",
-                    (long long)K->ne[0], (long long)V->ne[0], gqa_ratio, (int)gqa_opt_applies,
-                    q8_head_size_supported ? "TILE_Q8" : "TILE(fallback)");
-        }
+                                            (K->ne[0] != 576);
 
         if (q8_head_size_supported) {
             return BEST_FATTN_KERNEL_TILE_Q8;
